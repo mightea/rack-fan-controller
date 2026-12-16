@@ -117,7 +117,7 @@ to the jar's path) and Python 3. From `gen/`: `python run.py main_h` builds, rou
 ## Credits and licence
 
 Designed by mightea. The tray is built from the blank 70 mm tray of a 3D-printed 1U rack ("Pi Rack"),
-which is not part of this repository; check that design's licence before publishing the tray STLs.
+which is not part of this repository.
 
 Licence: **non-commercial use only** (see `LICENSE`).
 
