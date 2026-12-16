@@ -1,0 +1,23 @@
+Rack fan controller
+Copyright (c) 2026 mightea
+
+This project is licensed for non-commercial use only, under two licences:
+
+Hardware, 3D models and documentation
+  kicad/, production/, tray/*.stl, tray/print/, preview/, README.md
+  Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
+  Full text: LICENSE-HARDWARE.txt
+  https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+Software and firmware
+  gen/, tray/*.py, esphome/
+  PolyForm Noncommercial License 1.0.0
+  Full text: LICENSE-SOFTWARE.md
+  https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Required Notice: Copyright (c) 2026 mightea
+
+The tray is derived from the blank 70 mm tray of a third-party 3D-printed 1U rack ("Pi Rack"). That
+design keeps its own licence, which applies to the tray files in addition to the one above.
+
+For commercial use, contact the author.

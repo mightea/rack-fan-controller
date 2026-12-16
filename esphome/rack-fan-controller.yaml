@@ -1,0 +1,1564 @@
+---
+# Rack Fan Controller
+#
+# Main board rev H: carrier with a Waveshare-type ESP32-S3-ETH module (16 MB
+# flash, octal PSRAM), wired Ethernet through the W5500. No Wi-Fi.
+# Four 4-pin PC fan headers on the board, numbered FAN 1-4 (fans 1+2 = zone A,
+# fans 3+4 = zone B, one PWM per zone, a tach per fan), one SHT40 temperature
+# and humidity sensor at the rear edge of the board, door contact and buzzer.
+# The 1.9" ST7789 display and the KY-040 rotary encoder are modules on JST-XH
+# cables. The firmware runs the same with or without them plugged in: the
+# display is write-only and the encoder inputs have pull-ups on the board.
+#
+# User interface: LVGL (Home, speed dials, Settings, screensaver). Problems are
+# shown in yellow AND in words ("stopped", "No network"), never by red/green
+# alone.
+#
+# Pin map: gen/main_board_h.py in this repository.
+# Needs in secrets.yaml: api_key, ota_password (see secrets.example.yaml).
+# First flash: connect the module's USB-C socket (under its Ethernet jack) to a
+# computer and flash over USB; afterwards updates go over the network.
+#
+substitutions:
+  name: rack-fan-controller
+  friendly_name: Rack Fan Controller
+  # Fan headers FAN 1 + 2 = zone A, FAN 3 + 4 = zone B (rename the zones to taste)
+  zone_a: "Top"
+  zone_b: "Bottom"
+  # A fan counts as failed when its group is running and it turns slower than this
+  fault_rpm: "100"
+  # Lowest PWM duty the fans get when they are on: the 1-100 % scale is stretched over min_duty-100 %,
+  # so every speed above "off" is one the fans can hold without stalling.
+  min_duty: "20%"
+  # Auto mode without a working temperature sensor: both groups run at this speed
+  fallback_speed: "60"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  comment: "ESP32-S3-ETH rack fan controller (main board rev H): 4 fans, SHT40, display, encoder"
+  on_boot:
+    priority: -100
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: !lambda 'return id(ui_brightness);'
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+# GPIO43/44 (the default serial port) are used for the door contact and the
+# encoder button, so logs go to the module's USB port instead. A crash or
+# brownout only shows up in the USB log, not in the network log.
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: INFO
+
+# Reboot after 15 min without Home Assistant. This recovers a stalled network
+# chip on its own. Without network the device restarts every 15 min; the fans
+# briefly go to full speed and come back.
+api:
+  reboot_timeout: 15min
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Wired Ethernet through the W5500 on the ESP32-S3-ETH module (10/100, DHCP).
+# These pins are fixed by the module.
+ethernet:
+  type: W5500
+  clk_pin: GPIO13
+  mosi_pin: GPIO11
+  miso_pin: GPIO12
+  cs_pin: GPIO14
+  # Polled instead of using the interrupt line (GPIO10): with the interrupt the
+  # W5500 driver can miss an edge and the network goes silent while the link
+  # LED keeps blinking (seen 2026-11-26).
+  polling_interval: 10ms
+  reset_pin: GPIO9
+  interface: spi3          # the display uses SPI2
+
+debug:
+  update_interval: 10s
+
+# ---------------------------------------------------------------- fans
+# One open-drain MOSFET per zone drives the PWM pins of its two fan headers, which inverts the signal.
+# With the controller off or rebooting, the fans run at full speed (fail-safe).
+output:
+  - platform: ledc
+    id: pwm_a
+    pin: GPIO48
+    frequency: 25000 Hz
+    inverted: true
+    min_power: ${min_duty}
+    zero_means_zero: true
+  - platform: ledc
+    id: pwm_b
+    pin: GPIO17
+    frequency: 25000 Hz
+    inverted: true
+    min_power: ${min_duty}
+    zero_means_zero: true
+  - platform: ledc
+    id: pwm_backlight
+    pin: GPIO3
+    frequency: 1000 Hz
+  - platform: ledc
+    id: pwm_buzzer
+    pin: GPIO46
+
+# Buzzer: beeps every 30 s while a fan fault is active and the "Alarm Buzzer" switch is on.
+rtttl:
+  output: pwm_buzzer
+  gain: 50%                      # 50 % duty = loudest square wave (100 % would be constant on: clicks only)
+
+switch:
+  - platform: template
+    id: alarm_buzzer
+    name: "Alarm Buzzer"
+    icon: mdi:volume-high
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: ui_refresh
+    on_turn_off:
+      - script.execute: ui_refresh
+
+  # Auto mode: the device sets both fan groups from the rack temperature (see script auto_apply).
+  # Setting a speed by hand (dial or Home Assistant) switches it off.
+  - platform: template
+    id: auto_mode
+    name: "Auto Mode"
+    icon: mdi:fan-auto
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: auto_apply
+      - script.execute: ui_refresh
+    on_turn_off:
+      - script.execute: ui_refresh
+  # Which fan headers have a fan on them. A header that is switched off here never reports "stopped".
+  - platform: template
+    id: inst1
+    name: "Fan 1 Installed"
+    icon: mdi:fan
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: ui_refresh
+    on_turn_off:
+      - script.execute: ui_refresh
+  - platform: template
+    id: inst2
+    name: "Fan 2 Installed"
+    icon: mdi:fan
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: ui_refresh
+    on_turn_off:
+      - script.execute: ui_refresh
+  - platform: template
+    id: inst3
+    name: "Fan 3 Installed"
+    icon: mdi:fan
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: ui_refresh
+    on_turn_off:
+      - script.execute: ui_refresh
+  - platform: template
+    id: inst4
+    name: "Fan 4 Installed"
+    icon: mdi:fan
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: ui_refresh
+    on_turn_off:
+      - script.execute: ui_refresh
+
+button:
+  - platform: template
+    name: "Silence Alarm"
+    icon: mdi:bell-off
+    on_press:
+      - lambda: 'id(alarm_ack) = true;'
+      - script.execute: ui_refresh
+  - platform: restart
+    name: "Restart"
+    entity_category: config
+  - platform: template
+    name: "Buzzer Test"
+    icon: mdi:volume-high
+    entity_category: config
+    on_press:
+      - rtttl.play: "test:d=8,o=7,b=180:c,e,g"
+
+interval:
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(ui_saver);'
+          then:
+            - lvgl.widget.update:
+                id: sv_box
+                x: !lambda 'return (int) (random_uint32() % 86);'
+                y: !lambda 'return (int) (4 + random_uint32() % 58);'
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(alarm_buzzer).state && !id(alarm_ack) && ((id(fault1).state || id(fault2).state || id(fault3).state || id(fault4).state) || id(overtemp).state);'
+          then:
+            - rtttl.play: "alarm:d=8,o=7,b=200:a,p,a,p,a"
+  # housekeeping: auto mode, the acknowledge flag and the status LED
+  - interval: 30s
+    then:
+      - script.execute: auto_apply
+  - interval: 5s
+    then:
+      - lambda: |-
+          // an acknowledged alarm is forgotten once everything is fine again
+          if (id(alarm_ack) && !((id(fault1).state || id(fault2).state || id(fault3).state || id(fault4).state) || id(overtemp).state)) {
+            id(alarm_ack) = false;
+            id(ui_refresh).execute();
+          }
+      # status LED on the module: slow blink while anything is wrong (a pattern, not a colour)
+      - if:
+          condition:
+            lambda: 'return ((id(fault1).state || id(fault2).state || id(fault3).state || id(fault4).state) || id(overtemp).state || id(sensor_fault).state) && !id(led_alarm);'
+          then:
+            - lambda: 'id(led_alarm) = true;'
+            - light.turn_on:
+                id: status_rgb
+                brightness: 60%
+                red: 100%
+                green: 70%
+                blue: 0%
+                effect: "Alarm blink"
+      - if:
+          condition:
+            lambda: 'return !((id(fault1).state || id(fault2).state || id(fault3).state || id(fault4).state) || id(overtemp).state || id(sensor_fault).state) && id(led_alarm);'
+          then:
+            - lambda: 'id(led_alarm) = false;'
+            - light.turn_off: status_rgb
+
+fan:
+  - platform: speed
+    id: fans_a
+    name: "${zone_a} Fans"
+    output: pwm_a
+    restore_mode: RESTORE_DEFAULT_ON
+    on_state:
+      # a speed set by hand (dial, Home Assistant) ends auto mode; not during start-up, when the fan restores itself
+      - lambda: |-
+          int now = id(fans_a).state ? id(fans_a).speed : 0;
+          bool changed = now != id(last_a);
+          id(last_a) = now;
+          if (changed && id(auto_mode).state && !id(auto_busy) && millis() > 20000) id(auto_mode).turn_off();
+      - script.execute: ui_refresh
+  - platform: speed
+    id: fans_b
+    name: "${zone_b} Fans"
+    output: pwm_b
+    restore_mode: RESTORE_DEFAULT_ON
+    on_state:
+      # a speed set by hand (dial, Home Assistant) ends auto mode; not during start-up, when the fan restores itself
+      - lambda: |-
+          int now = id(fans_b).state ? id(fans_b).speed : 0;
+          bool changed = now != id(last_b);
+          id(last_b) = now;
+          if (changed && id(auto_mode).state && !id(auto_busy) && millis() > 20000) id(auto_mode).turn_off();
+      - script.execute: ui_refresh
+
+light:
+  # the module's own RGB LED (WS2812 on GPIO21), switchable from Home Assistant
+  - platform: esp32_rmt_led_strip
+    id: status_rgb
+    name: "Status LED"
+    pin: GPIO21
+    num_leds: 1
+    chipset: ws2812
+    channel_colors: RGB
+    restore_mode: ALWAYS_OFF
+    effects:
+      - strobe:
+          name: "Alarm blink"
+          colors:
+            - state: true
+              brightness: 60%
+              red: 100%
+              green: 70%
+              blue: 0%
+              duration: 250ms
+            - state: false
+              duration: 1750ms
+  - platform: monochromatic
+    id: backlight
+    name: "Display Backlight"
+    output: pwm_backlight
+    restore_mode: RESTORE_DEFAULT_ON
+    # One brightness for the Settings slider and this entity: a change from Home Assistant is taken over as the
+    # user's brightness (not while the screen is dimmed, and not the value restored at start-up).
+    on_state:
+      - lambda: |-
+          if (id(ui_dimmed) || id(ui_saver) || millis() < 20000) return;
+          auto v = id(backlight).remote_values;
+          if (!v.is_on()) return;
+          float b = v.get_brightness();
+          if (b < 0.1f) b = 0.1f;
+          if (fabsf(b - id(ui_brightness)) > 0.02f) {
+            id(ui_brightness) = b;
+            id(bright_sync).execute();
+          }
+
+sensor:
+  - platform: uptime
+    id: uptime_s
+    name: "Uptime"
+    entity_category: diagnostic
+  - platform: internal_temperature
+    id: chip_temp
+    name: "Chip Temperature"
+    entity_category: diagnostic
+  - platform: debug
+    free:
+      name: "Free Heap"
+      entity_category: diagnostic
+    loop_time:
+      name: "Loop Time"
+      entity_category: diagnostic
+
+  # Tachometer: 2 pulses per revolution -> pulses/min * 0.5 = RPM
+  - platform: pulse_counter
+    id: rpm1
+    on_value:
+      - script.execute: ui_refresh
+    name: "Fan 1 RPM (fast)"
+    internal: true                # 5 s values for fault detection and the display only
+    pin: GPIO42
+    use_pcnt: false               # software counter, so the filter below can be longer than 13 us
+    internal_filter: 500us        # ignores the extra edges a slow tach edge can produce (double counting)
+    unit_of_measurement: RPM
+    accuracy_decimals: 0
+    update_interval: 5s
+    filters:
+      - multiply: 0.5
+  - platform: pulse_counter
+    id: rpm2
+    on_value:
+      - script.execute: ui_refresh
+    name: "Fan 2 RPM (fast)"
+    internal: true                # 5 s values for fault detection and the display only
+    pin: GPIO41
+    use_pcnt: false               # software counter, so the filter below can be longer than 13 us
+    internal_filter: 500us        # ignores the extra edges a slow tach edge can produce (double counting)
+    unit_of_measurement: RPM
+    accuracy_decimals: 0
+    update_interval: 5s
+    filters:
+      - multiply: 0.5
+  - platform: pulse_counter
+    id: rpm3
+    on_value:
+      - script.execute: ui_refresh
+    name: "Fan 3 RPM (fast)"
+    internal: true                # 5 s values for fault detection and the display only
+    pin: GPIO39
+    use_pcnt: false               # software counter, so the filter below can be longer than 13 us
+    internal_filter: 500us        # ignores the extra edges a slow tach edge can produce (double counting)
+    unit_of_measurement: RPM
+    accuracy_decimals: 0
+    update_interval: 5s
+    filters:
+      - multiply: 0.5
+  - platform: pulse_counter
+    id: rpm4
+    on_value:
+      - script.execute: ui_refresh
+    name: "Fan 4 RPM (fast)"
+    internal: true                # 5 s values for fault detection and the display only
+    pin: GPIO38
+    use_pcnt: false               # software counter, so the filter below can be longer than 13 us
+    internal_filter: 500us        # ignores the extra edges a slow tach edge can produce (double counting)
+    unit_of_measurement: RPM
+    accuracy_decimals: 0
+    update_interval: 5s
+    filters:
+      - multiply: 0.5
+
+  # The RPM values Home Assistant records: one average per minute, published only when it changes by more
+  # than 30 rpm (or at least every 15 min), so the recorder gets a few hundred rows per fan per day instead of
+  # 17,000. Same names as before, so the entities in Home Assistant stay the same.
+  - platform: copy
+    source_id: rpm1
+    name: "Fan 1 RPM"
+    unit_of_measurement: RPM
+    state_class: measurement
+    icon: mdi:fan
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 60s
+      - or:
+          - delta: 30
+          - heartbeat: 15min
+  - platform: copy
+    source_id: rpm2
+    name: "Fan 2 RPM"
+    unit_of_measurement: RPM
+    state_class: measurement
+    icon: mdi:fan
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 60s
+      - or:
+          - delta: 30
+          - heartbeat: 15min
+  - platform: copy
+    source_id: rpm3
+    name: "Fan 3 RPM"
+    unit_of_measurement: RPM
+    state_class: measurement
+    icon: mdi:fan
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 60s
+      - or:
+          - delta: 30
+          - heartbeat: 15min
+  - platform: copy
+    source_id: rpm4
+    name: "Fan 4 RPM"
+    unit_of_measurement: RPM
+    state_class: measurement
+    icon: mdi:fan
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 60s
+      - or:
+          - delta: 30
+          - heartbeat: 15min
+
+  # SHT40 at the rear edge of the board (on a slotted tongue, facing the open back of the tray)
+  - platform: sht4x
+    address: 0x44
+    update_interval: 30s
+    temperature:
+      id: rack_temp
+      name: "Rack Temperature"
+      on_value:
+        - lambda: 'id(temp_ms) = millis(); id(temp_seen) = true;'
+        - script.execute: auto_apply
+        - script.execute: ui_refresh
+    humidity:
+      id: rack_hum
+      name: "Rack Humidity"
+      on_value:
+        - script.execute: ui_refresh
+
+  - platform: rotary_encoder
+    id: encoder
+    # KY-040 module on the ENCODER connector: CLK = A (GPIO1), DT = B (GPIO2)
+    pin_a: GPIO1
+    pin_b: GPIO2
+    # The KY-040 runs through one full quadrature cycle per detent: resolution 1 = one step per click
+    # (4 counted every edge, i.e. four steps per click).
+    resolution: 1
+    # LVGL reads this sensor for navigation; turning also wakes a dimmed screen.
+    # If turning clockwise moves the focus the wrong way, swap pin_a and pin_b.
+    on_value:
+      - script.execute: ui_wake
+
+# I2C: the SHT40 on the board, and the optional 4-pin I2C header for a second sensor on a cable
+# The clock is on GPIO0, the ESP32's boot-mode pin, on purpose: it only has a 4.7k pull-up and the SHT40 on it,
+# so nothing plugged into the board can hold it low at power-up (hence no strapping-pin warning for it).
+i2c:
+  sda: GPIO47
+  scl:
+    number: GPIO0
+    ignore_strapping_warning: true
+  frequency: 100kHz
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      id: reset_reason
+      name: "Reset Reason"
+      entity_category: diagnostic
+  - platform: ethernet_info
+    ip_address:
+      id: eth_ip
+      on_value:
+        - script.execute: ui_refresh
+      name: "IP Address"
+      entity_category: diagnostic
+
+binary_sensor:
+  # Door contact on the 2-pin DOOR connector: reed switch closed = door closed.
+  - platform: gpio
+    id: door
+    name: "Rack Door"
+    device_class: door
+    pin: GPIO43
+    filters:
+      - delayed_on: 50ms
+      - delayed_off: 50ms
+    on_state:
+      - script.execute: ui_refresh
+      - if:
+          condition:
+            binary_sensor.is_on: door
+          then:
+            - script.execute: ui_wake
+
+  # Fan faults: group is on but this fan is not turning. The 20 s delay covers spin-up.
+  - platform: template
+    id: fault1
+    on_state:
+      - script.execute: ui_refresh
+      - if:
+          condition:
+            lambda: 'return x;'
+          then:
+            - lambda: 'id(alarm_ack) = false;'
+            - script.execute: ui_wake
+    name: "Fan 1 Fault"
+    device_class: problem
+    lambda: 'return id(inst1).state && id(fans_a).state && id(fans_a).speed > 0 && !(id(rpm1).state > ${fault_rpm});'
+    filters:
+      - delayed_on: 20s
+  - platform: template
+    id: fault2
+    on_state:
+      - script.execute: ui_refresh
+      - if:
+          condition:
+            lambda: 'return x;'
+          then:
+            - lambda: 'id(alarm_ack) = false;'
+            - script.execute: ui_wake
+    name: "Fan 2 Fault"
+    device_class: problem
+    lambda: 'return id(inst2).state && id(fans_a).state && id(fans_a).speed > 0 && !(id(rpm2).state > ${fault_rpm});'
+    filters:
+      - delayed_on: 20s
+  - platform: template
+    id: fault3
+    on_state:
+      - script.execute: ui_refresh
+      - if:
+          condition:
+            lambda: 'return x;'
+          then:
+            - lambda: 'id(alarm_ack) = false;'
+            - script.execute: ui_wake
+    name: "Fan 3 Fault"
+    device_class: problem
+    lambda: 'return id(inst3).state && id(fans_b).state && id(fans_b).speed > 0 && !(id(rpm3).state > ${fault_rpm});'
+    filters:
+      - delayed_on: 20s
+  - platform: template
+    id: fault4
+    on_state:
+      - script.execute: ui_refresh
+      - if:
+          condition:
+            lambda: 'return x;'
+          then:
+            - lambda: 'id(alarm_ack) = false;'
+            - script.execute: ui_wake
+    name: "Fan 4 Fault"
+    device_class: problem
+    lambda: 'return id(inst4).state && id(fans_b).state && id(fans_b).speed > 0 && !(id(rpm4).state > ${fault_rpm});'
+    filters:
+      - delayed_on: 20s
+
+  # The SHT40 has not answered for 2 minutes (or never since start-up)
+  - platform: template
+    id: sensor_fault
+    name: "Rack Sensor Problem"
+    device_class: problem
+    entity_category: diagnostic
+    lambda: 'return !id(temp_seen) || (millis() - id(temp_ms)) > 120000;'
+    filters:
+      - delayed_on: 45s
+    on_state:
+      - script.execute: auto_apply
+      - script.execute: ui_refresh
+      - if:
+          condition:
+            lambda: 'return x;'
+          then:
+            - script.execute: ui_wake
+
+  # Rack too hot: at or above "Alarm Temperature", clears 1 degree below it. All fans go to 100 %.
+  - platform: template
+    id: overtemp
+    name: "Rack Over Temperature"
+    device_class: problem
+    lambda: |-
+      if (id(sensor_fault).state || isnan(id(rack_temp).state) || isnan(id(alarm_temp).state)) return false;
+      float thr = id(alarm_temp).state;
+      return id(rack_temp).state >= (id(overtemp).state ? thr - 1.0f : thr);
+    on_press:
+      - lambda: |-
+          id(alarm_ack) = false;
+          id(auto_busy) = true;
+          { auto c = id(fans_a).turn_on(); c.set_speed(100); c.perform(); }
+          { auto c = id(fans_b).turn_on(); c.set_speed(100); c.perform(); }
+          id(auto_busy) = false;
+      - script.execute: ui_wake
+    on_state:
+      - script.execute: auto_apply
+      - script.execute: ui_refresh
+
+  # encoder push button (SW on the ENCODER connector); not on GPIO0 any more, so holding the knob at power-up
+  # cannot start the ESP32 in download mode
+  - platform: gpio
+    id: encoder_button
+    pin:
+      number: GPIO44
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      # a press while the buzzer is sounding silences this alarm (until a new problem appears)
+      - lambda: |-
+          if ((id(fault1).state || id(fault2).state || id(fault3).state || id(fault4).state) || id(overtemp).state) {
+            id(alarm_ack) = true;
+            id(ui_refresh).execute();
+          }
+      - script.execute: ui_wake
+
+# Speed setpoints for the dials (internal: Home Assistant controls the same fans through the fan entities),
+# then the settings of auto mode and the over-temperature alarm.
+number:
+  - platform: template
+    id: auto_lo
+    name: "Auto Start Temperature"
+    icon: mdi:thermometer-low
+    entity_category: config
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    min_value: 10
+    max_value: 45
+    step: 0.5
+    optimistic: true
+    restore_value: true
+    initial_value: 26
+    on_value:
+      - script.execute: auto_apply
+  - platform: template
+    id: auto_hi
+    name: "Auto Full Speed Temperature"
+    icon: mdi:thermometer-high
+    entity_category: config
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    min_value: 15
+    max_value: 60
+    step: 0.5
+    optimistic: true
+    restore_value: true
+    initial_value: 36
+    on_value:
+      - script.execute: auto_apply
+  - platform: template
+    id: alarm_temp
+    name: "Alarm Temperature"
+    icon: mdi:thermometer-alert
+    entity_category: config
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    min_value: 25
+    max_value: 80
+    step: 0.5
+    optimistic: true
+    restore_value: true
+    initial_value: 42
+    on_value:
+      - script.execute: auto_apply
+  - platform: template
+    id: set_a
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 5
+    lambda: 'return id(fans_a).state ? id(fans_a).speed : 0;'
+    set_action:
+      - if:
+          condition:
+            lambda: 'return x < 1;'
+          then:
+            - fan.turn_off: fans_a
+          else:
+            - fan.turn_on:
+                id: fans_a
+                speed: !lambda 'return (int) x;'
+  - platform: template
+    id: set_b
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 5
+    lambda: 'return id(fans_b).state ? id(fans_b).speed : 0;'
+    set_action:
+      - if:
+          condition:
+            lambda: 'return x < 1;'
+          then:
+            - fan.turn_off: fans_b
+          else:
+            - fan.turn_on:
+                id: fans_b
+                speed: !lambda 'return (int) x;'
+
+# ---------------------------------------------------------------- display + LVGL user interface
+# 320 x 170 landscape, black background (blends into the black bezel), orange accent like the bezel inlay.
+# Navigation with the encoder: turn = move the orange focus frame, press = select.
+#   Home: two zone cards and a settings button. Press a card -> that zone's speed dial, already in edit mode:
+#   turn to set the speed in 5 % steps, press to finish (back to Home).
+#   After 60 s without input the screen dims and returns to Home; turning, pressing, an open door or a fan
+#   fault brings it back. A yellow banner over the bottom edge names a stopped fan on every screen.
+#   Home: rack air (temperature, humidity, door) on the left, one card per fan pair on the right.
+#   Screensaver (can be switched off in Settings): after the same 60 s only the temperature, the humidity and
+#   the two speeds stay on screen and move to a new spot every minute.
+spi:
+  clk_pin: GPIO16
+  mosi_pin: GPIO18
+
+display:
+  # 1.9" 170x320 IPS ST7789 module with 8 pins (GND VCC SCL SDA RES DC CS BLK) on the DISPLAY connector,
+  # lying on its side with the pin header on the LEFT (rev H tray). The board ties the module's CS pin to ground, which is
+  # why SPI mode 3 is set and no cs_pin is given. If the picture is upside down, swap mirror_x and mirror_y.
+  - platform: ili9xxx
+    id: tft
+    model: ST7789V
+    dc_pin: GPIO15
+    reset_pin: GPIO40             # the display's own reset line (rev H); the module's RUN pin is not used
+    spi_mode: MODE3
+    data_rate: 20MHz              # the display hangs on 20 cm of loose jumper wires; 40MHz is possible on short ones
+    invert_colors: true
+    dimensions:
+      width: 320
+      height: 170
+      offset_width: 0
+      offset_height: 35
+    transform:
+      swap_xy: true
+      mirror_x: true              # turned 180 degrees for the rev H tray (pin header on the left)
+      mirror_y: false
+    update_interval: never        # LVGL draws only what changed
+    auto_clear_enabled: false
+
+color:
+  - { id: c_bg,     hex: "000000" }
+  - { id: c_card,   hex: "141414" }
+  - { id: c_line,   hex: "2A2A2A" }
+  - { id: c_text,   hex: "F2F2F2" }
+  - { id: c_dim,    hex: "8A8A8A" }
+  - { id: c_accent, hex: "FF7A1A" }
+  - { id: c_warn,   hex: "FFC400" }   # problems: yellow plus words, never red/green
+
+# Material Design Icons, only the glyphs used here (downloaded once when compiling)
+font:
+  - file:
+      type: web
+      url: https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/v7.4.47/fonts/materialdesignicons-webfont.ttf
+    id: icons
+    size: 18
+    bpp: 4
+    glyphs:
+      - "\U000F0210"   # fan
+      - "\U000F050F"   # thermometer
+      - "\U000F058E"   # water-percent
+      - "\U000F081B"   # door-closed
+      - "\U000F081C"   # door-open
+      - "\U000F009A"   # bell
+      - "\U000F009B"   # bell-off
+      - "\U000F0493"   # cog
+      - "\U000F0200"   # ethernet
+      - "\U000F0026"   # alert
+      - "\U000F0141"   # chevron-left
+      - "\U000F00E0"   # brightness-6
+
+globals:
+  - id: ui_brightness          # brightness set on the settings screen, 0..1
+    type: float
+    restore_value: true
+    initial_value: '0.8'
+  - id: ui_dimmed
+    type: bool
+    initial_value: 'false'
+  - id: ui_saver_on            # screensaver enabled (settings screen)
+    type: bool
+    restore_value: true
+    initial_value: 'true'
+  - id: ui_saver               # the screensaver is showing right now
+    type: bool
+    initial_value: 'false'
+  - id: alarm_ack              # the current alarm was silenced (knob press or "Silence Alarm")
+    type: bool
+    initial_value: 'false'
+  - id: last_a                 # last speed of each group (0 = off), to tell a real change from a repeat
+    type: int
+    initial_value: '-1'
+  - id: last_b
+    type: int
+    initial_value: '-1'
+  - id: auto_busy              # auto mode / the over-temperature alarm is setting the fans right now
+    type: bool
+    initial_value: 'false'
+  - id: led_alarm
+    type: bool
+    initial_value: 'false'
+  - id: temp_seen              # the SHT40 has answered at least once since start-up
+    type: bool
+    initial_value: 'false'
+  - id: temp_ms                # millis() of its last answer
+    type: uint32_t
+    initial_value: '0'
+  - id: ui_editing             # a speed dial is open: don't move it while it is being turned
+    type: bool
+    initial_value: 'false'
+
+script:
+  # wake a dimmed screen and leave the screensaver. Called by the encoder, the door and the fan faults.
+  # lv_display_trigger_activity restarts LVGL's idle timer, so the screen also goes back to sleep after a wake-up
+  # that did not come from the encoder (door, fault).
+  - id: ui_wake
+    then:
+      - lambda: 'lv_display_trigger_activity(NULL);'
+      - if:
+          condition:
+            lambda: 'return id(ui_saver);'
+          then:
+            - lambda: 'id(ui_saver) = false;'
+            - lvgl.widget.hide: v_saver
+            - script.execute: ui_home
+      - if:
+          condition:
+            lambda: 'return id(ui_dimmed);'
+          then:
+            - lambda: 'id(ui_dimmed) = false;'
+            - light.turn_on:
+                id: backlight
+                brightness: !lambda 'return id(ui_brightness);'
+                transition_length: 200ms
+
+  # Auto mode: speed from the rack temperature. At or below "Auto Start Temperature" the fans run at the lowest
+  # step (5 % on the scale = min_duty), at "Auto Full Speed Temperature" at 100 %, in 5 % steps in between.
+  # Small changes (one step) are skipped so the fans do not hunt. Too hot = 100 %, no sensor = fallback_speed.
+  - id: auto_apply
+    then:
+      - lambda: |-
+          if (!id(auto_mode).state) return;
+          int target;
+          if (id(overtemp).state) {
+            target = 100;
+          } else if (id(sensor_fault).state) {
+            target = ${fallback_speed};
+          } else if (isnan(id(rack_temp).state) || isnan(id(auto_lo).state) || isnan(id(auto_hi).state)) {
+            return;                       // just started, no reading yet: keep the restored speed
+          } else {
+            float lo = id(auto_lo).state, hi = id(auto_hi).state;
+            if (hi < lo + 1.0f) hi = lo + 1.0f;
+            float f = (id(rack_temp).state - lo) / (hi - lo);
+            if (f < 0.0f) f = 0.0f;
+            if (f > 1.0f) f = 1.0f;
+            target = 5 + (int) roundf(f * 19.0f) * 5;
+          }
+          id(auto_busy) = true;
+          {
+            int cur = id(fans_a).state ? id(fans_a).speed : 0;
+            if (abs(target - cur) >= 10 || (target != cur && (target == 5 || target == 100 || cur == 0))) {
+              auto c = id(fans_a).turn_on(); c.set_speed(target); c.perform();
+            }
+          }
+          {
+            int cur = id(fans_b).state ? id(fans_b).speed : 0;
+            if (abs(target - cur) >= 10 || (target != cur && (target == 5 || target == 100 || cur == 0))) {
+              auto c = id(fans_b).turn_on(); c.set_speed(target); c.perform();
+            }
+          }
+          id(auto_busy) = false;
+
+  # move the Settings slider to the stored brightness
+  - id: bright_sync
+    then:
+      - lvgl.slider.update:
+          id: sl_bright
+          value: !lambda 'return id(ui_brightness) * 100.0f;'
+
+  # back to the home screen, focus on the first card
+  - id: ui_home
+    then:
+      - lambda: 'id(ui_editing) = false;'
+      - lvgl.widget.hide: [v_zone_a, v_zone_b, v_settings]
+      - lvgl.widget.show: v_home
+      - lvgl.widget.focus: card_a
+      - script.execute: ui_refresh
+
+  # write every value on screen; called whenever a reading or state changes. The short delay merges bursts
+  # and makes sure nothing is drawn before LVGL exists (fans, switch and sensors publish during setup).
+  - id: ui_refresh
+    mode: restart
+    then:
+      - delay: 100ms
+      - if:
+          condition:
+            lambda: 'return !id(ui_editing);'
+          then:
+            - lvgl.arc.update:
+                id: arc_a
+                value: !lambda 'return id(fans_a).state ? id(fans_a).speed / 5 : 0;'
+            - lvgl.arc.update:
+                id: arc_b
+                value: !lambda 'return id(fans_b).state ? id(fans_b).speed / 5 : 0;'
+      - lvgl.widget.update:
+          id: sw_buzzer
+          state:
+            checked: !lambda 'return id(alarm_buzzer).state;'
+      - lvgl.widget.update:
+          id: sw_auto
+          state:
+            checked: !lambda 'return id(auto_mode).state;'
+      - lvgl.label.update:
+          id: st_title
+          text: !lambda 'return std::string(id(auto_mode).state ? "RACK FANS    AUTO" : "RACK FANS    MANUAL");'
+      - lvgl.widget.update:
+          id: sw_saver
+          state:
+            checked: !lambda 'return id(ui_saver_on);'
+      - lvgl.label.update:
+          id: sv_temp
+          text: !lambda 'return (id(sensor_fault).state || isnan(id(rack_temp).state)) ? std::string("--.-°") : str_sprintf("%.1f°", id(rack_temp).state);'
+      - lvgl.label.update:
+          id: sv_fans
+          text: !lambda |-
+            std::string a = id(fans_a).state ? str_sprintf("%d%%", id(fans_a).speed) : std::string("off");
+            std::string b = id(fans_b).state ? str_sprintf("%d%%", id(fans_b).speed) : std::string("off");
+            return "${zone_a} " + a + "    ${zone_b} " + b;
+      - lvgl.label.update:
+          id: [a_speed, za_speed_lbl]
+          text: !lambda 'return id(fans_a).state ? str_sprintf("%d%%", id(fans_a).speed) : std::string("Off");'
+      - lvgl.label.update:
+          id: [b_speed, zb_speed_lbl]
+          text: !lambda 'return id(fans_b).state ? str_sprintf("%d%%", id(fans_b).speed) : std::string("Off");'
+      - lvgl.bar.update:
+          id: a_bar
+          value: !lambda 'return id(fans_a).state ? id(fans_a).speed : 0;'
+      - lvgl.bar.update:
+          id: b_bar
+          value: !lambda 'return id(fans_b).state ? id(fans_b).speed : 0;'
+      - lvgl.label.update:
+          id: [rk_temp, za_temp, zb_temp]
+          text: !lambda 'return (id(sensor_fault).state || isnan(id(rack_temp).state)) ? std::string("--.-°") : str_sprintf("%.1f°", id(rack_temp).state);'
+      - lvgl.label.update:
+          id: [rk_hum, za_hum, zb_hum, sv_hum]
+          text: !lambda 'return (id(sensor_fault).state || isnan(id(rack_hum).state)) ? std::string("--%") : str_sprintf("%.0f%%", id(rack_hum).state);'
+      # fans: light grey dot + rpm when turning, dark grey dot when off. A stopped fan gets a warning triangle,
+      # a yellow dot and the word "stopped": shape and words, never colour alone.
+      - lvgl.label.update:
+          id: [a1_rpm, za1_rpm]
+          text: !lambda 'return !id(inst1).state ? std::string("none") : id(fault1).state ? std::string("stopped") : (!id(fans_a).state || isnan(id(rpm1).state)) ? std::string("--") : str_sprintf("%.0f rpm", id(rpm1).state);'
+          text_color: !lambda 'return id(fault1).state ? lv_color_hex(0xFFC400) : lv_color_hex(0xF2F2F2);'
+      - lvgl.label.update:
+          id: [a2_rpm, za2_rpm]
+          text: !lambda 'return !id(inst2).state ? std::string("none") : id(fault2).state ? std::string("stopped") : (!id(fans_a).state || isnan(id(rpm2).state)) ? std::string("--") : str_sprintf("%.0f rpm", id(rpm2).state);'
+          text_color: !lambda 'return id(fault2).state ? lv_color_hex(0xFFC400) : lv_color_hex(0xF2F2F2);'
+      - lvgl.label.update:
+          id: [b1_rpm, zb1_rpm]
+          text: !lambda 'return !id(inst3).state ? std::string("none") : id(fault3).state ? std::string("stopped") : (!id(fans_b).state || isnan(id(rpm3).state)) ? std::string("--") : str_sprintf("%.0f rpm", id(rpm3).state);'
+          text_color: !lambda 'return id(fault3).state ? lv_color_hex(0xFFC400) : lv_color_hex(0xF2F2F2);'
+      - lvgl.label.update:
+          id: [b2_rpm, zb2_rpm]
+          text: !lambda 'return !id(inst4).state ? std::string("none") : id(fault4).state ? std::string("stopped") : (!id(fans_b).state || isnan(id(rpm4).state)) ? std::string("--") : str_sprintf("%.0f rpm", id(rpm4).state);'
+          text_color: !lambda 'return id(fault4).state ? lv_color_hex(0xFFC400) : lv_color_hex(0xF2F2F2);'
+      - lvgl.widget.update:
+          id: [a1_dot, za1_dot]
+          bg_color: !lambda 'return id(fault1).state ? lv_color_hex(0xFFC400) : (id(fans_a).state && id(rpm1).state > 0) ? lv_color_hex(0xBDBDBD) : lv_color_hex(0x4A4A4A);'
+      - lvgl.widget.update:
+          id: [a2_dot, za2_dot]
+          bg_color: !lambda 'return id(fault2).state ? lv_color_hex(0xFFC400) : (id(fans_a).state && id(rpm2).state > 0) ? lv_color_hex(0xBDBDBD) : lv_color_hex(0x4A4A4A);'
+      - lvgl.widget.update:
+          id: [b1_dot, zb1_dot]
+          bg_color: !lambda 'return id(fault3).state ? lv_color_hex(0xFFC400) : (id(fans_b).state && id(rpm3).state > 0) ? lv_color_hex(0xBDBDBD) : lv_color_hex(0x4A4A4A);'
+      - lvgl.widget.update:
+          id: [b2_dot, zb2_dot]
+          bg_color: !lambda 'return id(fault4).state ? lv_color_hex(0xFFC400) : (id(fans_b).state && id(rpm4).state > 0) ? lv_color_hex(0xBDBDBD) : lv_color_hex(0x4A4A4A);'
+      - lvgl.label.update:
+          id: [a1_warn, za1_warn]
+          text: !lambda 'return std::string(id(fault1).state ? "\U000F0026" : "");'
+      - lvgl.label.update:
+          id: [a2_warn, za2_warn]
+          text: !lambda 'return std::string(id(fault2).state ? "\U000F0026" : "");'
+      - lvgl.label.update:
+          id: [b1_warn, zb1_warn]
+          text: !lambda 'return std::string(id(fault3).state ? "\U000F0026" : "");'
+      - lvgl.label.update:
+          id: [b2_warn, zb2_warn]
+          text: !lambda 'return std::string(id(fault4).state ? "\U000F0026" : "");'
+      # door (rack panel), bell (top bar) and the status line at the bottom of the home screen
+      - lvgl.label.update:
+          id: rk_door_icon
+          text: !lambda 'return std::string(id(door).state ? "\U000F081C" : "\U000F081B");'
+          text_color: !lambda 'return id(door).state ? lv_color_hex(0xF2F2F2) : lv_color_hex(0x8A8A8A);'
+      - lvgl.label.update:
+          id: rk_door
+          text: !lambda 'return std::string(id(door).state ? "open" : "closed");'
+          text_color: !lambda 'return id(door).state ? lv_color_hex(0xF2F2F2) : lv_color_hex(0x8A8A8A);'
+      - lvgl.label.update:
+          id: st_net
+          text: !lambda 'return id(eth_ip).has_state() && !id(eth_ip).state.empty() ? "Network OK   " + id(eth_ip).state : std::string("No network");'
+      - lvgl.label.update:
+          id: st_bell
+          text: !lambda 'return std::string(id(alarm_buzzer).state && !id(alarm_ack) ? "\U000F009A" : "\U000F009B");'
+      - lvgl.label.update:
+          id: set_info
+          text: !lambda 'return "IP " + (id(eth_ip).has_state() && !id(eth_ip).state.empty() ? id(eth_ip).state : std::string("no link"));'
+      # banner: stopped fans and a missing network, in words, on yellow
+      - if:
+          condition:
+            lambda: 'return (id(fault1).state || id(fault2).state || id(fault3).state || id(fault4).state) || id(overtemp).state || id(sensor_fault).state || !(id(eth_ip).has_state() && !id(eth_ip).state.empty());'
+          then:
+            - lvgl.label.update:
+                id: alert_text
+                text: !lambda |-
+                  const bool f[4] = {id(fault1).state, id(fault2).state, id(fault3).state, id(fault4).state};
+                  const char *n[4] = {"Fan 1", "Fan 2", "Fan 3", "Fan 4"};
+                  int count = 0; std::string last;
+                  for (int i = 0; i < 4; i++) if (f[i]) { count++; last = n[i]; }
+                  std::string msg = count > 1 ? str_sprintf("%d fans stopped", count) : count == 1 ? last + " stopped" : "";
+                  if (id(overtemp).state)
+                    msg += std::string(msg.empty() ? "Rack too hot" : ", too hot") + str_sprintf(" %.0f°", id(rack_temp).state);
+                  if (id(sensor_fault).state)
+                    msg += msg.empty() ? "No temperature sensor" : ", no sensor";
+                  if (!(id(eth_ip).has_state() && !id(eth_ip).state.empty()))
+                    msg += msg.empty() ? "No network" : ", no network";
+                  return msg;
+            - lvgl.widget.show: alert
+          else:
+            - lvgl.widget.hide: alert
+
+lvgl:
+  displays: tft
+  encoders:
+    sensor: encoder
+    enter_button: encoder_button
+    long_press_time: 600ms
+  bg_color: c_bg
+  text_font: montserrat_14
+  text_color: c_text
+  on_idle:
+    - timeout: 60s
+      then:
+        - script.execute: ui_home
+        - lambda: 'id(ui_dimmed) = true;'
+        - light.turn_on:
+            id: backlight
+            brightness: !lambda 'return id(ui_brightness) * 0.2f;'
+            transition_length: 1s
+        # screensaver: only the rack temperature, humidity and the two speeds, moved to a new spot every minute.
+        # Not while a fan is stopped, the rack is too hot or the sensor is missing: the home screen with its warnings stays up then.
+        - if:
+            condition:
+              lambda: 'return id(ui_saver_on) && !((id(fault1).state || id(fault2).state || id(fault3).state || id(fault4).state) || id(overtemp).state || id(sensor_fault).state);'
+            then:
+              - lambda: 'id(ui_saver) = true;'
+              - lvgl.widget.hide: v_home
+              - lvgl.widget.show: v_saver
+  on_boot:
+    - lvgl.slider.update:
+        id: sl_bright
+        value: !lambda 'return id(ui_brightness) * 100.0f;'
+    - script.execute: ui_refresh
+
+  # LVGL's default theme marks the encoder focus with a blue outline; it is replaced by the orange frame
+  # (cards, buttons) or an orange outline (switch, slider) below.
+  theme:
+    dark_mode: true
+    obj:
+      bg_opa: TRANSP
+      border_width: 0
+      pad_all: 0
+      radius: 0
+      scrollbar_mode: "OFF"
+    label:
+      text_color: c_text
+    button:
+      bg_color: c_card
+      bg_opa: COVER
+      radius: 10
+      border_width: 1
+      border_color: c_line
+      shadow_width: 0
+      pad_all: 0
+      focused:
+        border_color: c_accent
+        border_width: 2
+      focus_key:
+        border_color: c_accent
+        border_width: 2
+        outline_width: 0
+      pressed:
+        bg_color: c_line
+    bar:
+      bg_color: c_line
+      bg_opa: COVER
+      radius: 3
+      indicator:
+        bg_color: c_accent
+        radius: 3
+    arc:
+      arc_color: c_line
+      arc_width: 12
+      arc_rounded: true
+      indicator:
+        arc_color: c_accent
+        arc_width: 12
+      knob:
+        bg_opa: TRANSP
+        edited:
+          bg_color: c_text
+          bg_opa: COVER
+          pad_all: 3
+      focus_key:
+        outline_width: 0
+    slider:
+      bg_color: c_line
+      bg_opa: COVER
+      radius: 4
+      indicator:
+        bg_color: c_accent
+      knob:
+        bg_color: c_text
+        pad_all: 3
+      focus_key:
+        outline_color: c_accent
+        outline_width: 2
+        outline_pad: 4
+    switch:
+      bg_color: c_line
+      bg_opa: COVER
+      indicator:
+        bg_color: c_line
+        checked:
+          bg_color: c_accent
+      knob:
+        bg_color: c_text
+        pad_all: -3
+      focus_key:
+        outline_color: c_accent
+        outline_width: 2
+        outline_pad: 2
+
+  widgets:
+    # ============================================================ HOME
+    # Top bar (title, buzzer, settings), the rack air panel on the left (the board's one SHT40 and the door),
+    # one card per fan pair on the right, and a status line along the bottom. The yellow banner (top_layer)
+    # covers the status line when something is wrong.
+    - obj:
+        id: v_home
+        x: 0
+        y: 0
+        width: 320
+        height: 170
+        scrollable: false
+        widgets:
+          # focus order follows the order of creation: fans 1 + 2, fans 3 + 4, settings
+          # ---- fans 1 + 2
+          - button:
+              id: card_a
+              x: 108
+              y: 24
+              width: 208
+              height: 59
+              on_click:
+                - lvgl.arc.update:
+                    id: arc_a
+                    value: !lambda 'return id(fans_a).state ? id(fans_a).speed / 5 : 0;'
+                - lambda: 'id(ui_editing) = true;'
+                - lvgl.widget.hide: v_home
+                - lvgl.widget.show: v_zone_a
+                - lvgl.widget.focus:
+                    id: arc_a
+                    editing: true
+              widgets:
+                - label: { x: 10, y: 5, text: "${zone_a}", text_color: c_dim }
+                - bar: { id: a_bar, x: 76, y: 11, width: 68, height: 4, min_value: 0, max_value: 100, value: 0 }
+                - label: { id: a_speed, align: TOP_RIGHT, x: -10, y: 3, text: "--", text_font: montserrat_16 }
+                - obj: { id: a1_dot, x: 10, y: 28, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+                - label: { x: 24, y: 23, text: "Fan 1", text_color: c_dim }
+                - label: { id: a1_warn, x: 68, y: 22, text: "", text_font: icons, text_color: c_warn }
+                - label: { id: a1_rpm, align: TOP_RIGHT, x: -10, y: 23, text: "--" }
+                - obj: { id: a2_dot, x: 10, y: 45, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+                - label: { x: 24, y: 40, text: "Fan 2", text_color: c_dim }
+                - label: { id: a2_warn, x: 68, y: 39, text: "", text_font: icons, text_color: c_warn }
+                - label: { id: a2_rpm, align: TOP_RIGHT, x: -10, y: 40, text: "--" }
+          # ---- fans 3 + 4
+          - button:
+              id: card_b
+              x: 108
+              y: 87
+              width: 208
+              height: 59
+              on_click:
+                - lvgl.arc.update:
+                    id: arc_b
+                    value: !lambda 'return id(fans_b).state ? id(fans_b).speed / 5 : 0;'
+                - lambda: 'id(ui_editing) = true;'
+                - lvgl.widget.hide: v_home
+                - lvgl.widget.show: v_zone_b
+                - lvgl.widget.focus:
+                    id: arc_b
+                    editing: true
+              widgets:
+                - label: { x: 10, y: 5, text: "${zone_b}", text_color: c_dim }
+                - bar: { id: b_bar, x: 76, y: 11, width: 68, height: 4, min_value: 0, max_value: 100, value: 0 }
+                - label: { id: b_speed, align: TOP_RIGHT, x: -10, y: 3, text: "--", text_font: montserrat_16 }
+                - obj: { id: b1_dot, x: 10, y: 28, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+                - label: { x: 24, y: 23, text: "Fan 3", text_color: c_dim }
+                - label: { id: b1_warn, x: 68, y: 22, text: "", text_font: icons, text_color: c_warn }
+                - label: { id: b1_rpm, align: TOP_RIGHT, x: -10, y: 23, text: "--" }
+                - obj: { id: b2_dot, x: 10, y: 45, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+                - label: { x: 24, y: 40, text: "Fan 4", text_color: c_dim }
+                - label: { id: b2_warn, x: 68, y: 39, text: "", text_font: icons, text_color: c_warn }
+                - label: { id: b2_rpm, align: TOP_RIGHT, x: -10, y: 40, text: "--" }
+          # ---- rack air: temperature, humidity, door
+          - obj:
+              x: 4
+              y: 24
+              width: 100
+              height: 122
+              radius: 10
+              bg_color: c_card
+              bg_opa: COVER
+              border_width: 1
+              border_color: c_line
+              scrollable: false
+              clickable: false
+              widgets:
+                - label: { x: 10, y: 7, text: "Rack air", text_font: montserrat_12, text_color: c_dim }
+                - label: { id: rk_temp, x: 10, y: 24, text: "--.-°", text_font: montserrat_28 }
+                - label: { x: 8, y: 60, text: "\U000F058E", text_font: icons, text_color: c_dim }
+                - label: { id: rk_hum, x: 30, y: 62, text: "--%" }
+                - obj: { x: 10, y: 86, width: 80, height: 1, bg_opa: COVER, bg_color: c_line }
+                - label: { id: rk_door_icon, x: 8, y: 96, text: "\U000F081B", text_font: icons, text_color: c_dim }
+                - label: { x: 30, y: 91, text: "Door", text_font: montserrat_12, text_color: c_dim }
+                - label: { id: rk_door, x: 30, y: 104, text: "closed", text_color: c_dim }
+          # ---- top bar
+          - label: { id: st_title, x: 8, y: 5, text: "RACK FANS", text_font: montserrat_12, text_color: c_dim }
+          - label: { id: st_bell, x: 256, y: 2, text: "\U000F009A", text_font: icons, text_color: c_dim }
+          - button:
+              id: btn_settings
+              x: 282
+              y: 0
+              width: 34
+              height: 22
+              radius: 6
+              border_width: 0
+              bg_opa: TRANSP
+              on_click:
+                - lvgl.widget.hide: v_home
+                - lvgl.widget.show: v_settings
+                - lvgl.widget.focus: btn_set_back
+              widgets:
+                - label: { align: CENTER, text: "\U000F0493", text_font: icons, text_color: c_dim }
+          # ---- status line
+          - label: { x: 6, y: 150, text: "\U000F0200", text_font: icons, text_color: c_dim }
+          - label: { id: st_net, x: 28, y: 152, text: "Network --", text_font: montserrat_12, text_color: c_dim }
+
+    # ============================================================ FANS 1 + 2: speed dial
+    - obj:
+        id: v_zone_a
+        x: 0
+        y: 0
+        width: 320
+        height: 170
+        hidden: true
+        scrollable: false
+        widgets:
+          - button:
+              id: btn_za_back
+              x: 4
+              y: 4
+              width: 32
+              height: 26
+              radius: 8
+              on_click: [script.execute: ui_home]
+              widgets:
+                - label: { align: CENTER, text: "\U000F0141", text_font: icons }
+          - label: { x: 46, y: 9, text: "${zone_a} fans", text_font: montserrat_16 }
+          - label: { align: TOP_RIGHT, x: -8, y: 11, text: "Fans 1 + 2", text_font: montserrat_12, text_color: c_dim }
+          - arc:
+              id: arc_a
+              x: 6
+              y: 34
+              width: 132
+              height: 132
+              min_value: 0
+              max_value: 20          # 5 % per encoder step
+              value: 0
+              adjustable: true
+              on_value:
+                # only while the dial is open: ui_refresh also moves the arc, and that must not count as a manual change
+                - if:
+                    condition:
+                      lambda: 'return id(ui_editing);'
+                    then:
+                      - number.set:
+                          id: set_a
+                          value: !lambda 'return x * 5;'
+              on_click: [script.execute: ui_home]   # press while turning = done
+              widgets:
+                - label: { id: za_speed_lbl, align: CENTER, y: -6, text: "--", text_font: montserrat_28 }
+                - label: { align: CENTER, y: 22, text: "SPEED", text_font: montserrat_12, text_color: c_dim }
+          - obj: { id: za1_dot, x: 152, y: 49, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+          - label: { x: 166, y: 44, text: "Fan 1", text_color: c_dim }
+          - label: { id: za1_warn, x: 210, y: 43, text: "", text_font: icons, text_color: c_warn }
+          - label: { id: za1_rpm, align: TOP_RIGHT, x: -8, y: 44, text: "--" }
+          - obj: { id: za2_dot, x: 152, y: 71, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+          - label: { x: 166, y: 66, text: "Fan 2", text_color: c_dim }
+          - label: { id: za2_warn, x: 210, y: 65, text: "", text_font: icons, text_color: c_warn }
+          - label: { id: za2_rpm, align: TOP_RIGHT, x: -8, y: 66, text: "--" }
+          - obj: { x: 150, y: 90, width: 162, height: 1, bg_opa: COVER, bg_color: c_line }
+          - label: { x: 148, y: 97, text: "\U000F050F", text_font: icons, text_color: c_dim }
+          - label: { id: za_temp, x: 168, y: 99, text: "--.-°" }
+          - label: { x: 232, y: 97, text: "\U000F058E", text_font: icons, text_color: c_dim }
+          - label: { id: za_hum, x: 254, y: 99, text: "--%", text_color: c_dim }
+          - label: { x: 150, y: 126, text: "Turn to set the speed\nPress when done", text_font: montserrat_12, text_color: c_dim }
+
+    # ============================================================ FANS 3 + 4: speed dial
+    - obj:
+        id: v_zone_b
+        x: 0
+        y: 0
+        width: 320
+        height: 170
+        hidden: true
+        scrollable: false
+        widgets:
+          - button:
+              id: btn_zb_back
+              x: 4
+              y: 4
+              width: 32
+              height: 26
+              radius: 8
+              on_click: [script.execute: ui_home]
+              widgets:
+                - label: { align: CENTER, text: "\U000F0141", text_font: icons }
+          - label: { x: 46, y: 9, text: "${zone_b} fans", text_font: montserrat_16 }
+          - label: { align: TOP_RIGHT, x: -8, y: 11, text: "Fans 3 + 4", text_font: montserrat_12, text_color: c_dim }
+          - arc:
+              id: arc_b
+              x: 6
+              y: 34
+              width: 132
+              height: 132
+              min_value: 0
+              max_value: 20          # 5 % per encoder step
+              value: 0
+              adjustable: true
+              on_value:
+                # only while the dial is open: ui_refresh also moves the arc, and that must not count as a manual change
+                - if:
+                    condition:
+                      lambda: 'return id(ui_editing);'
+                    then:
+                      - number.set:
+                          id: set_b
+                          value: !lambda 'return x * 5;'
+              on_click: [script.execute: ui_home]   # press while turning = done
+              widgets:
+                - label: { id: zb_speed_lbl, align: CENTER, y: -6, text: "--", text_font: montserrat_28 }
+                - label: { align: CENTER, y: 22, text: "SPEED", text_font: montserrat_12, text_color: c_dim }
+          - obj: { id: zb1_dot, x: 152, y: 49, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+          - label: { x: 166, y: 44, text: "Fan 3", text_color: c_dim }
+          - label: { id: zb1_warn, x: 210, y: 43, text: "", text_font: icons, text_color: c_warn }
+          - label: { id: zb1_rpm, align: TOP_RIGHT, x: -8, y: 44, text: "--" }
+          - obj: { id: zb2_dot, x: 152, y: 71, width: 8, height: 8, radius: 4, bg_opa: COVER, bg_color: 0x4A4A4A }
+          - label: { x: 166, y: 66, text: "Fan 4", text_color: c_dim }
+          - label: { id: zb2_warn, x: 210, y: 65, text: "", text_font: icons, text_color: c_warn }
+          - label: { id: zb2_rpm, align: TOP_RIGHT, x: -8, y: 66, text: "--" }
+          - obj: { x: 150, y: 90, width: 162, height: 1, bg_opa: COVER, bg_color: c_line }
+          - label: { x: 148, y: 97, text: "\U000F050F", text_font: icons, text_color: c_dim }
+          - label: { id: zb_temp, x: 168, y: 99, text: "--.-°" }
+          - label: { x: 232, y: 97, text: "\U000F058E", text_font: icons, text_color: c_dim }
+          - label: { id: zb_hum, x: 254, y: 99, text: "--%", text_color: c_dim }
+          - label: { x: 150, y: 126, text: "Turn to set the speed\nPress when done", text_font: montserrat_12, text_color: c_dim }
+
+    # ============================================================ SETTINGS
+    - obj:
+        id: v_settings
+        x: 0
+        y: 0
+        width: 320
+        height: 170
+        hidden: true
+        scrollable: false
+        widgets:
+          - button:
+              id: btn_set_back
+              x: 4
+              y: 4
+              width: 32
+              height: 26
+              radius: 8
+              on_click: [script.execute: ui_home]
+              widgets:
+                - label: { align: CENTER, text: "\U000F0141", text_font: icons }
+          - label: { x: 46, y: 9, text: "Settings", text_font: montserrat_16 }
+          # auto mode
+          - label: { x: 12, y: 33, text: "Auto mode" }
+          - switch:
+              id: sw_auto
+              align: TOP_RIGHT
+              x: -14
+              y: 31
+              width: 40
+              height: 19
+              state:
+                checked: true
+              on_value:
+                - if:
+                    condition:
+                      lambda: 'return x;'
+                    then:
+                      - switch.turn_on: auto_mode
+                    else:
+                      - switch.turn_off: auto_mode
+          # alarm buzzer
+          - label: { x: 12, y: 55, text: "Alarm buzzer" }
+          - switch:
+              id: sw_buzzer
+              align: TOP_RIGHT
+              x: -14
+              y: 53
+              width: 40
+              height: 19
+              state:
+                checked: true
+              on_value:
+                - if:
+                    condition:
+                      lambda: 'return x;'
+                    then:
+                      - switch.turn_on: alarm_buzzer
+                    else:
+                      - switch.turn_off: alarm_buzzer
+          # screensaver after 60 s without input
+          - label: { x: 12, y: 77, text: "Screensaver" }
+          - switch:
+              id: sw_saver
+              align: TOP_RIGHT
+              x: -14
+              y: 75
+              width: 40
+              height: 19
+              state:
+                checked: true
+              on_value:
+                - lambda: 'id(ui_saver_on) = x;'
+          # brightness
+          - label: { x: 12, y: 99, text: "Brightness" }
+          - slider:
+              id: sl_bright
+              x: 128
+              y: 104
+              width: 176
+              height: 8
+              min_value: 10
+              max_value: 100
+              value: 80
+              on_value:
+                - lambda: 'id(ui_brightness) = x / 100.0f;'
+                - light.turn_on:
+                    id: backlight
+                    brightness: !lambda 'return x / 100.0f;'
+          # all fans to full speed (this is a manual speed, so it also ends auto mode)
+          - button:
+              id: btn_full
+              x: 8
+              y: 121
+              width: 304
+              height: 26
+              radius: 8
+              on_click:
+                - fan.turn_on: { id: fans_a, speed: 100 }
+                - fan.turn_on: { id: fans_b, speed: 100 }
+                - script.execute: ui_home
+              widgets:
+                - label: { align: CENTER, text: "\U000F0210", text_font: icons, x: -62, text_color: c_accent }
+                - label: { align: CENTER, x: 10, text: "All fans to 100 %" }
+          - label: { id: set_info, x: 12, y: 152, text: "IP --", text_font: montserrat_12, text_color: c_dim }
+          - label: { align: TOP_RIGHT, x: -12, y: 152, text: "esph-${system_name}", text_font: montserrat_12, text_color: c_dim }
+
+    # ============================================================ SCREENSAVER
+    # Shown after 60 s without input, with the backlight at 20 %. Nothing here takes the encoder focus: the
+    # first turn or press only wakes the screen (ui_wake) and brings the home screen back.
+    - obj:
+        id: v_saver
+        x: 0
+        y: 0
+        width: 320
+        height: 170
+        hidden: true
+        scrollable: false
+        clickable: false
+        widgets:
+          - obj:
+              id: sv_box
+              x: 40
+              y: 30
+              width: 230
+              height: 82
+              scrollable: false
+              clickable: false
+              widgets:
+                - label: { id: sv_temp, x: 0, y: 0, text: "--.-°", text_font: montserrat_48 }
+                - label: { x: 150, y: 22, text: "\U000F058E", text_font: icons, text_color: c_dim }
+                - label: { id: sv_hum, x: 172, y: 23, text: "--%", text_font: montserrat_16, text_color: c_dim }
+                - label: { id: sv_fans, x: 2, y: 62, text: "", text_color: c_dim }
+
+  # problem banner (yellow, black text, in words), drawn above every screen in place of the status line
+  top_layer:
+    widgets:
+      - obj:
+          id: alert
+          x: 0
+          y: 148
+          width: 320
+          height: 22
+          hidden: true
+          bg_color: c_warn
+          bg_opa: COVER
+          clickable: false
+          scrollable: false
+          widgets:
+            - label: { x: 8, align: LEFT_MID, text: "\U000F0026", text_font: icons, text_color: 0x000000 }
+            - label: { id: alert_text, x: 32, align: LEFT_MID, width: 284, long_mode: DOT, text: "", text_color: 0x000000 }

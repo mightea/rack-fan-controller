@@ -1,0 +1,13 @@
+Designator,Part,Suggested part,Side,Note,Where to buy
+BZ1,piezo buzzer,"TDK PS1240P02BT piezo, 12.2 mm, 5 mm pitch",top layer (F),solder by hand,https://www.aliexpress.com/item/1005009329997127.html
+J1,12V DC 5.5x2.1,DC-005 barrel jack 5.5 x 2.1 mm,top layer (F),solder by hand,https://www.aliexpress.com/item/1005002631533365.html
+J5,DISPLAY,"XH2.54 8-pin header, straight (JST B8B-XH-A type)",top layer (F),solder by hand,https://www.aliexpress.com/item/32869189894.html
+J6,ENCODER,"XH2.54 5-pin header, straight (JST B5B-XH-A type)",top layer (F),solder by hand,https://www.aliexpress.com/item/32869189894.html
+J7,I2C EXT,"XH2.54 4-pin header, straight (optional external SHT40 breakout)",top layer (F),"optional, not populated",https://www.aliexpress.com/item/32869189894.html
+J8,DOOR,"XH2.54 2-pin header, straight (JST B2B-XH-A type)",top layer (F),solder by hand,https://www.aliexpress.com/item/32869189894.html
+J11,ESP32-S3-ETH header pins 21-40,"ESP32-S3-ETH (Waveshare), 2x 1x20 female header 2.54 mm",top layer (F),solder by hand,https://www.aliexpress.com/item/1005008069448845.html
+J12,ESP32-S3-ETH header pins 1-20,"ESP32-S3-ETH (Waveshare), 2x 1x20 female header 2.54 mm",top layer (F),solder by hand,https://www.aliexpress.com/item/1005008069448845.html
+J21,FAN 1,"4-pin PWM fan header, keyed (Molex 47053-1000 type)",top layer (F),solder by hand,https://www.aliexpress.com/item/1005003241022331.html
+J22,FAN 2,"4-pin PWM fan header, keyed (Molex 47053-1000 type)",top layer (F),solder by hand,https://www.aliexpress.com/item/1005003241022331.html
+J23,FAN 3,"4-pin PWM fan header, keyed (Molex 47053-1000 type)",top layer (F),solder by hand,https://www.aliexpress.com/item/1005003241022331.html
+J24,FAN 4,"4-pin PWM fan header, keyed (Molex 47053-1000 type)",top layer (F),solder by hand,https://www.aliexpress.com/item/1005003241022331.html
