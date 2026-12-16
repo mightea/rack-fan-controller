@@ -4,6 +4,10 @@ ESPHome fan controller for the 24U rack, designed by **mightea**. One main board
 double-width (140 mm) 3D-printed tray of the 1U rack. Wired Ethernet, no Wi-Fi. Home Assistant integration
 through the ESPHome API.
 
+![Main board rev H, 3D render from KiCad](preview/board-render.png)
+
+![Tray with the board, display and encoder (CAD fit check)](preview/tray_revH_assembly.png)
+
 ## Hardware
 
 - **Main board rev H**: carrier for an ESP32-S3-ETH module (Waveshare design, ESP32-S3R8, 16 MB flash, W5500,
